@@ -28,7 +28,8 @@
 
 .PARAMETER OutputPath
     Destination for the consolidated JSON report. Relative paths are resolved
-    from the current location. Parent directories are created when approved.
+    from the current filesystem location. Specify a file, not a directory.
+    Parent directories are created only when the write is approved.
 
 .PARAMETER GraphClientId
     Entra application client ID used for Microsoft Graph sign-in. Alias: -ClientId.
@@ -234,6 +235,9 @@
     PartialSections, SkippedSections, FailedCollectors, and ExitCode.
 
 .NOTES
+    Change: Validate report destinations before sign-in and skip copying
+    omitted site rows during counts-only exports.
+
     Requires PowerShell 7.0 or later. The default Microsoft Graph sign-in is
     interactive device code. -NonInteractive/-Headless with a certificate, or an
     existing Connect-MgGraph session, runs without a prompt. Optional
@@ -250,6 +254,11 @@
        FailedCollectors is greater than zero.
 
     Change log:
+    - 2026-12-17: Secure Score addressed state uses only the latest
+      controlStateUpdates entry (by updatedDateTime) and Microsoft's state
+      names (Default, Ignored, ThirdParty, Reviewed). A control set back to
+      Default is open again, and Reviewed counts as addressed. completed,
+      riskAccepted, and alternativeMitigation are still treated as addressed.
     - 2026-12-15: ScriptVersion is 1.5.1. RoleManagement.Read.Directory is
       satisfied by RoleEligibilitySchedule.Read.Directory together with
       RoleAssignmentSchedule.Read.Directory, or by RoleManagement.Read.All
@@ -310,6 +319,9 @@
       members, guests, and admins.
     Documentation:
     https://github.com/directorcia/Office365/wiki/Microsoft-365-AI-Readiness-Export-%E2%80%90-Execution-and-Operations-Guide
+
+.LINK
+    https://github.com/directorcia/Office365/wiki/Microsoft-365-AI-Readiness-Export-%E2%80%90-Execution-and-Operations-Guide
 #>
 
 #requires -Version 7.0
@@ -331,6 +343,7 @@ param(
 
     [Parameter(ParameterSetName = 'Standard')]
     [ValidateNotNullOrEmpty()]
+    [ValidateScript({ -not [string]::IsNullOrWhiteSpace($_) }, ErrorMessage = 'OutputPath must contain a file name.')]
     [string]$OutputPath = ".\AIReadiness_$(Get-Date -Format 'yyyyMMdd_HHmmss').json",
 
     [Parameter(ParameterSetName = 'Standard')]
@@ -528,12 +541,28 @@ function Write-Reassurance {
 function Resolve-OutputFilePath {
     param([Parameter(Mandatory)][string]$Path)
 
-    $currentLocation = (Get-Location).Path
-    $resolvedPath = if ([System.IO.Path]::IsPathRooted($Path)) {
-        [System.IO.Path]::GetFullPath($Path)
+    $provider = $drive = $null
+    try {
+        # Resolve relative paths against the PowerShell location, not the process working directory.
+        $resolvedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
+            $Path, [ref]$provider, [ref]$drive
+        )
     }
-    else {
-        [System.IO.Path]::GetFullPath((Join-Path -Path $currentLocation -ChildPath $Path))
+    catch {
+        throw "Cannot resolve OutputPath '$Path'. Check the drive and path. $($_.Exception.Message)"
+    }
+    if ($provider.Name -ne 'FileSystem' -or $Path -match '[\\/]$' -or [System.IO.Directory]::Exists($resolvedPath)) {
+        throw "OutputPath '$Path' must name a filesystem file, not a directory or another provider."
+    }
+    if ([System.IO.Path]::GetFileName($resolvedPath).IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -ge 0) {
+        throw "OutputPath '$Path' contains invalid filename characters. Choose a valid report name."
+    }
+    $parent = [System.IO.Path]::GetDirectoryName($resolvedPath)
+    while ($parent -and -not [System.IO.Directory]::Exists($parent)) {
+        if ([System.IO.File]::Exists($parent)) {
+            throw "Cannot create OutputPath '$Path': '$parent' is a file. Choose a different parent directory."
+        }
+        $parent = [System.IO.Path]::GetDirectoryName($parent)
     }
 
     return $resolvedPath
@@ -1731,23 +1760,90 @@ function Get-CopilotSummaryActiveUserCount {
     return $null
 }
 
+function ConvertTo-SecureScoreUtcDateTimeOffset {
+    # Same parsing as Analysis/Secure Score/o365-secure-score-extract.ps1 (ConvertTo-UtcDateTimeOffset).
+    # Parses ISO strings, DateTime and DateTimeOffset values. Returns $null when the value is empty or unparseable.
+    param([AllowNull()][object]$Value)
+
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [System.DateTimeOffset]) { return $Value.ToUniversalTime() }
+    if ($Value -is [datetime]) {
+        $dateValue = $Value
+        if ($dateValue.Kind -eq [System.DateTimeKind]::Unspecified) {
+            $dateValue = [datetime]::SpecifyKind($dateValue, [System.DateTimeKind]::Utc)
+        }
+        return ([System.DateTimeOffset]$dateValue).ToUniversalTime()
+    }
+
+    $text = ([string]$Value).Trim()
+    if ($text.Length -eq 0) { return $null }
+    $parsed = [System.DateTimeOffset]::MinValue
+    $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+    if ([System.DateTimeOffset]::TryParse($text, [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$parsed)) {
+        return $parsed
+    }
+    return $null
+}
+
+function ConvertTo-ControlStateKey {
+    # Case-, spacing- and punctuation-insensitive key: 'Third Party', 'third-party' and 'ThirdParty' all map to 'thirdparty'.
+    param([AllowNull()][object]$State)
+
+    if ($null -eq $State) { return '' }
+    return (([string]$State).Trim().ToLowerInvariant() -replace '[^a-z0-9]', '')
+}
+
+function Get-SecureScoreControlLatestState {
+    # Same rule as Analysis/Secure Score/o365-secure-score-extract.ps1: returns the newest
+    # controlStateUpdates entry (by updatedDateTime; later array position breaks ties and orders
+    # entries that have no timestamp). Graph keeps the whole history, so older entries must not count.
+    param([AllowNull()][object]$Control)
+
+    $updates = Get-ObjectPropertyValue -InputObject $Control -Name 'controlStateUpdates' -Default $null
+    $latestState = $null
+    $latestStamp = $null
+    if ($null -ne $updates -and $updates -isnot [string]) {
+        $bestDate = [System.DateTimeOffset]::MinValue
+        $bestIndex = -1
+        $index = -1
+        foreach ($update in @($updates)) {
+            $index++
+            if ($null -eq $update) { continue }
+            $updateState = [string](Get-ObjectPropertyValue -InputObject $update -Name 'state' -Default '')
+            if ([string]::IsNullOrWhiteSpace($updateState)) { continue }
+            $rawStamp = Get-ObjectPropertyValue -InputObject $update -Name 'updatedDateTime' -Default $null
+            $stamp = ConvertTo-SecureScoreUtcDateTimeOffset -Value $rawStamp
+            $candidateDate = if ($null -ne $stamp) { $stamp } else { [System.DateTimeOffset]::MinValue }
+            if ($bestIndex -lt 0 -or $candidateDate -ge $bestDate) {
+                $bestDate = $candidateDate
+                $bestIndex = $index
+                $latestState = $updateState.Trim()
+                $latestStamp = if ($null -ne $rawStamp) { [string]$rawStamp } else { $null }
+            }
+        }
+    }
+
+    return [pscustomobject]@{
+        State           = $latestState
+        UpdatedDateTime = $latestStamp
+    }
+}
+
 function Get-SecureScoreAddressedState {
-    # Same states as Analysis/Secure Score/o365-secure-score-extract.ps1.
-    # A profile is addressed when any controlStateUpdates entry uses one of them.
+    # Same rule as Analysis/Secure Score/o365-secure-score-extract.ps1: only the latest
+    # controlStateUpdates entry counts. It is addressed when its state (compared with
+    # ConvertTo-ControlStateKey) is in AddressedStates; Default, or no state, is open, so a
+    # control set to Ignored and later back to Default is open again.
+    # Returns the latest state as Graph reported it, or $null when the control is open.
     param(
         [AllowNull()][object]$Control,
         [System.Collections.Generic.HashSet[string]]$AddressedStates
     )
 
-    $updates = Get-ObjectPropertyValue -InputObject $Control -Name 'controlStateUpdates' -Default $null
-    if ($null -eq $updates -or $updates -is [string]) { return $null }
-
-    foreach ($update in @($updates)) {
-        if ($null -eq $update) { continue }
-        $state = [string](Get-ObjectPropertyValue -InputObject $update -Name 'state' -Default '')
-        if (-not [string]::IsNullOrWhiteSpace($state) -and $AddressedStates.Contains($state)) { return $state }
-    }
-
+    $latest = Get-SecureScoreControlLatestState -Control $Control
+    $key = ConvertTo-ControlStateKey -State $latest.State
+    if ($key.Length -eq 0 -or $null -eq $AddressedStates) { return $null }
+    if ($AddressedStates.Contains($key)) { return $latest.State }
     return $null
 }
 
@@ -1775,22 +1871,32 @@ function Get-SecureScoreOpenControlAssessment {
     # Same join as Analysis/Secure Score/o365-secure-score-extract.ps1:
     # controlScores.controlName equals the control profile id. Open means the
     # control was scored, pointsAvailable (max - current, floored at 0) is > 0,
-    # and the profile is not addressed. Catalog profiles absent from the latest
+    # and the profile is not addressed (its latest controlStateUpdates entry is
+    # Ignored, ThirdParty or Reviewed). Catalog profiles absent from the latest
     # score are not applicable, so they are not open.
     param(
         [AllowNull()][object[]]$ControlProfiles,
         [AllowNull()][object[]]$ControlScores
     )
 
+    # Control states reported by Microsoft Graph (secureScoreControlStateUpdate.state): Default,
+    # Ignored, ThirdParty, Reviewed. Default means open. Matching ignores case, spaces and punctuation.
     $addressedStates = @(
+        'Ignored',
+        'ThirdParty',
+        'Reviewed'
+    )
+    # Names used by earlier versions of these scripts. Graph does not document them; they are
+    # still honoured so exports from tenants or tools that use them keep their meaning.
+    $legacyAddressedStateAliases = @(
         'completed',
-        'ignored',
-        'thirdParty',
         'riskAccepted',
         'alternativeMitigation'
     )
     $addressedSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($stateName in $addressedStates) { $null = $addressedSet.Add($stateName) }
+    foreach ($stateName in @($addressedStates + $legacyAddressedStateAliases)) {
+        $null = $addressedSet.Add((ConvertTo-ControlStateKey -State $stateName))
+    }
 
     $scoreByName = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($scoreEntry in @($ControlScores)) {
@@ -1889,7 +1995,7 @@ function Get-SecureScoreOpenControlAssessment {
             $gapList.Add($openRecord) | Out-Null
         }
         elseif ($pointsAvailable -gt 0 -and $isAddressed) {
-            # Ignored, risk-accepted, and other addressed controls can still have
+            # Ignored, ThirdParty, Reviewed, and other addressed controls can still have
             # points available (for example MFARegistrationV2). They stay out of the
             # open count and stay on the gap list with an explicit flag.
             $addressedWithPointsRemaining++
@@ -2384,22 +2490,19 @@ function ConvertTo-AnonymizedNode {
 }
 
 function Copy-ExportNode {
-    param([AllowNull()]$Node)
+    param(
+        [AllowNull()]$Node,
+        [switch]$SiteCountsOnly,
+        [switch]$OmitSites
+    )
 
     if ($null -eq $Node) { return $null }
     if ($Node -is [string] -or $Node -is [System.ValueType] -or $Node -is [datetime] -or $Node -is [datetimeoffset] -or $Node -is [enum]) {
         return $Node
     }
 
-    if ($Node -is [System.Collections.IDictionary]) {
-        $copy = [ordered]@{}
-        foreach ($key in @($Node.Keys)) {
-            $copy[[string]$key] = Copy-ExportNode -Node $Node[$key]
-        }
-        return $copy
-    }
-
-    if (($Node -is [System.Collections.IEnumerable]) -and -not ($Node -is [string])) {
+    $isDictionary = $Node -is [System.Collections.IDictionary]
+    if (-not $isDictionary -and $Node -is [System.Collections.IEnumerable]) {
         $items = [System.Collections.Generic.List[object]]::new()
         foreach ($item in @($Node)) {
             $items.Add((Copy-ExportNode -Node $item)) | Out-Null
@@ -2407,11 +2510,30 @@ function Copy-ExportNode {
         return ,$items.ToArray()
     }
 
-    $objectCopy = [ordered]@{}
-    foreach ($property in @($Node.PSObject.Properties)) {
-        $objectCopy[$property.Name] = Copy-ExportNode -Node $property.Value
+    $copy = [ordered]@{}
+    if ($isDictionary) {
+        $entries = $Node.GetEnumerator()
     }
-    return $objectCopy
+    else {
+        $entries = $Node.PSObject.Properties
+    }
+    foreach ($entry in $entries) {
+        $key = if ($isDictionary) { [string]$entry.Key } else { $entry.Name }
+        $value = $entry.Value
+        # Only SharePointOneDrive.Sites is omitted. Other sections can also have a Sites key.
+        if ($OmitSites -and $key -eq 'Sites') {
+            $omittedCount = if ($null -eq $value) { 0 } else { @($value).Count }
+            $copy[$key] = @()
+            continue
+        }
+        $copy[$key] = Copy-ExportNode -Node $value -OmitSites:($SiteCountsOnly -and $key -eq 'SharePointOneDrive')
+    }
+    if ($OmitSites -and $copy.Contains('Sites')) {
+        $copy['SiteInventoryDetail'] = 'counts-only'
+        $copy['OmittedSiteRowCount'] = $omittedCount
+        $copy['SiteDetailNote'] = 'Per-site rows were omitted by -SiteCountsOnly. Aggregate counts in this section and in SharePointExposureAdvanced are unchanged.'
+    }
+    return $copy
 }
 
 function Protect-ReadinessExport {
@@ -2421,17 +2543,7 @@ function Protect-ReadinessExport {
         [switch]$SiteCountsOnly
     )
 
-    $copy = Copy-ExportNode -Node $Report
-    if ($SiteCountsOnly -and ($copy -is [System.Collections.IDictionary]) -and $copy.Contains('SharePointOneDrive')) {
-        $sharePoint = $copy['SharePointOneDrive']
-        if ($sharePoint -is [System.Collections.IDictionary] -and $sharePoint.Contains('Sites')) {
-            $omittedCount = @($sharePoint['Sites']).Count
-            $sharePoint['Sites'] = @()
-            $sharePoint['SiteInventoryDetail'] = 'counts-only'
-            $sharePoint['OmittedSiteRowCount'] = $omittedCount
-            $sharePoint['SiteDetailNote'] = 'Per-site rows were omitted by -SiteCountsOnly. Aggregate counts in this section and in SharePointExposureAdvanced are unchanged.'
-        }
-    }
+    $copy = Copy-ExportNode -Node $Report -SiteCountsOnly:$SiteCountsOnly
 
     if ($Anonymize) {
         return (ConvertTo-AnonymizedNode -Node $copy)
@@ -7560,6 +7672,8 @@ if ($SharePointCollectionChild) {
 
     exit 0
 }
+
+$connectionAttempted = $false
 try {
     $resolvedOutputPath = Resolve-OutputFilePath -Path $OutputPath
     Initialize-GraphRuntimeState
@@ -7574,6 +7688,7 @@ try {
     if (-not $modulesOk) {
         Write-Warning 'Some optional PowerShell modules are unavailable; continuing with Graph REST and available service connectors.'
     }
+    $connectionAttempted = $true
     Connect-Services
 
     Write-Phase 'Permission Validation'
@@ -7651,7 +7766,7 @@ try {
     Write-Phase 'Output'
     $reportWritten = $false
     if ($PSCmdlet.ShouldProcess($resolvedOutputPath, 'Write AI readiness JSON report')) {
-        $outputDirectory = Split-Path -Path $resolvedOutputPath -Parent
+        $outputDirectory = [System.IO.Path]::GetDirectoryName($resolvedOutputPath)
         if (-not [string]::IsNullOrWhiteSpace($outputDirectory) -and -not (Test-Path -LiteralPath $outputDirectory)) {
             [void][System.IO.Directory]::CreateDirectory($outputDirectory)
         }
@@ -7670,7 +7785,12 @@ try {
             $exportReport = Protect-ReadinessExport -Report $exportReport -Anonymize:$Anonymize -SiteCountsOnly:$SiteCountsOnly
         }
 
-        $exportReport | ConvertTo-Json -Depth 15 | Out-File -LiteralPath $resolvedOutputPath -Encoding utf8NoBOM -ErrorAction Stop
+        try {
+            $exportReport | ConvertTo-Json -Depth 15 | Out-File -LiteralPath $resolvedOutputPath -Encoding utf8NoBOM -ErrorAction Stop
+        }
+        catch {
+            throw "Could not export JSON to '$resolvedOutputPath'. Check write access and free space. $($_.Exception.Message)"
+        }
         $reportWritten = $true
         Write-Step "AI readiness export complete: $resolvedOutputPath" -Color Green
     }
@@ -7757,7 +7877,9 @@ finally {
     # ========================================================================
     # CLEANUP
     # ========================================================================
-    Disconnect-Services
+    if ($connectionAttempted) {
+        Disconnect-Services
+    }
 }
 
 $global:LASTEXITCODE = $script:ExitCode
